@@ -1,823 +1,416 @@
 // ==UserScript==
-// @name         自动学习助手
+// @name         课程自动下一集助手（通用版）
 // @namespace    http://tampermonkey.net/
-// @version      1.1
-// @description  自动处理视频播放和课程导航
-// @author       E7G
-// @match        https://mooc1.chaoxing.com/mycourse/studentstudy*
+// @version      2.0
+// @description  视频播完弹出“下一节”时自动点击，支持任意课程平台（含 iframe），带视频防卡住与可视化控制面板。Fork 自 E7G/ocs-helper (MIT)
+// @author       E7G (原作者) / WorkBuddy (通用化改造)
+// @match        *://*/*
 // @grant        GM_setValue
 // @grant        GM_getValue
 // ==/UserScript==
 
-(function() {
+(function () {
     'use strict';
-    
-    function loadSettings() {
-        try {
-            const saved = GM_getValue('settings');
-            if (saved) {
-                return JSON.parse(saved);
-            }
-        } catch (e) {
-            console.log('[自动学习助手] 加载设置失败:', e);
-        }
-        return null;
-    }
-    
-    function saveSettings(settings) {
-        try {
-            GM_setValue('settings', JSON.stringify(settings));
-            console.log('[自动学习助手] 设置已保存');
-        } catch (e) {
-            console.log('[自动学习助手] 保存设置失败:', e);
-        }
-    }
-    
-    const defaultSettings = {
+
+    /* ==================== 配置区：适配其他平台主要改这里 ==================== */
+    const CONFIG = {
+        checkInterval: 2000,          // 检测间隔（毫秒）
+        videoStuckTime: 8000,         // 视频卡住多少毫秒后跳到结尾
+        afterClickDelay: 4000,        // 点完“下一节”后等待加载的时间
+        maxConsecutiveNoButton: 6,    // 连续几次找不到按钮就判定为最后一节
+        maxFrameDepth: 3,             // iframe 最大递归深度
+        videoEndThreshold: 1.5,       // 距离结尾小于该秒数视为播完
+        debug: true,                  // 是否在控制台输出日志
+
+        // 出现这些文字，认为“本节课已学完”（优先级最高）
+        completionKeywords: [
+            '本章节学习完成', '学习完成', '恭喜你', '本节完成', '课程完成'
+        ],
+
+        // 这些文字的按钮会被当作“下一节”点击（按数组顺序匹配）
+        nextKeywords: [
+            '下一节', '下一课', '下一章', '下一个', '继续学习', '下一个视频', 'Next', 'next'
+        ],
+
+        // 以下为控制面板开关
         enableVideoStuckCheck: true,
         enableAutoNext: true,
-        enableSkipChapterTest: false,
         isRunning: true
     };
-    
-    const savedSettings = loadSettings();
-    
-    const CONFIG = {
-        checkInterval: 2000,
-        videoStuckTime: 5000,
-        debug: true,
-        maxConsecutiveNoButton: 3,
-        iframeLoadDelay: 3000,
-        enableVideoStuckCheck: savedSettings?.enableVideoStuckCheck ?? defaultSettings.enableVideoStuckCheck,
-        enableAutoNext: savedSettings?.enableAutoNext ?? defaultSettings.enableAutoNext,
-        enableSkipChapterTest: savedSettings?.enableSkipChapterTest ?? defaultSettings.enableSkipChapterTest,
-        isRunning: savedSettings?.isRunning ?? defaultSettings.isRunning
-    };
-    
-    // 全局状态
-    let state = {
-        consecutiveNoButtonCount: 0,
-        isLastSection: false,
-        skipCheckUntil: 0
-    };
-    
-    // 日志函数
-    function log(message) {
-        if (CONFIG.debug) {
-            console.log(`[自动学习助手] ${message}`);
+    /* ==================================================================== */
+
+    // ---------- 设置持久化 ----------
+    function loadSettings() {
+        try {
+            const saved = GM_getValue('settings_v2');
+            if (saved) return JSON.parse(saved);
+        } catch (e) {
+            console.log('[课程助手] 读取设置失败:', e);
         }
-    }
-    
-    // 获取视频元素（支持iframe嵌套）
-    function getVideoElement() {
-        // 先在主文档中查找
-        let video = document.querySelector('video#video_html5_api.vjs-tech');
-        if (video) {
-            log('在主文档中找到视频元素');
-            return video;
-        }
-        
-        // 在所有同源iframe中递归查找
-        const iframes = document.querySelectorAll('iframe');
-        log(`扫描 ${iframes.length} 个iframe中的视频元素...`);
-        
-        for (let i = 0; i < iframes.length; i++) {
-            try {
-                const iframe = iframes[i];
-                const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
-                
-                if (iframeDoc) {
-                    video = iframeDoc.querySelector('video#video_html5_api.vjs-tech');
-                    if (video) {
-                        log(`在iframe[${i}]中找到视频元素 (src: ${iframe.src || '无src'})`);
-                        return video;
-                    }
-                    
-                    // 递归查找嵌套iframe
-                    const nestedIframes = iframeDoc.querySelectorAll('iframe');
-                    for (let j = 0; j < nestedIframes.length; j++) {
-                        try {
-                            const nestedIframe = nestedIframes[j];
-                            const nestedDoc = nestedIframe.contentDocument || nestedIframe.contentWindow?.document;
-                            
-                            if (nestedDoc) {
-                                video = nestedDoc.querySelector('video#video_html5_api.vjs-tech');
-                                if (video) {
-                                    log(`在嵌套iframe[${i}][${j}]中找到视频元素 (src: ${nestedIframe.src || '无src'})`);
-                                    return video;
-                                }
-                            }
-                        } catch (e) {
-                            log(`访问嵌套iframe[${i}][${j}]失败: ${e.message}`);
-                        }
-                    }
-                }
-            } catch (e) {
-                log(`访问iframe[${i}]失败: ${e.message}`);
-            }
-        }
-        
-        log('未在任何文档中找到视频元素');
         return null;
     }
-    
-    // 获取任务点元素（支持iframe嵌套）
-    function getTaskElement() {
-        // 先在主文档中查找
-        let taskElement = findTaskElementInDocument(document);
-        if (taskElement) {
-            return taskElement;
-        }
-        
-        // 在所有同源iframe中递归查找
-        const iframes = document.querySelectorAll('iframe');
-        log(`扫描 ${iframes.length} 个iframe中的任务点元素...`);
-        
-        for (let i = 0; i < iframes.length; i++) {
-            try {
-                const iframe = iframes[i];
-                const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
-                
-                if (iframeDoc) {
-                    taskElement = findTaskElementInDocument(iframeDoc);
-                    if (taskElement) {
-                        log(`在iframe[${i}]中找到任务点元素 (src: ${iframe.src || '无src'})`);
-                        return taskElement;
-                    }
-                    
-                    // 递归查找嵌套iframe
-                    const nestedIframes = iframeDoc.querySelectorAll('iframe');
-                    for (let j = 0; j < nestedIframes.length; j++) {
-                        try {
-                            const nestedIframe = nestedIframes[j];
-                            const nestedDoc = nestedIframe.contentDocument || nestedIframe.contentWindow?.document;
-                            
-                            if (nestedDoc) {
-                                taskElement = findTaskElementInDocument(nestedDoc);
-                                if (taskElement) {
-                                    log(`在嵌套iframe[${i}][${j}]中找到任务点元素 (src: ${nestedIframe.src || '无src'})`);
-                                    return taskElement;
-                                }
-                            }
-                        } catch (e) {
-                            log(`访问嵌套iframe[${i}][${j}]失败: ${e.message}`);
-                        }
-                    }
-                }
-            } catch (e) {
-                log(`访问iframe[${i}]失败: ${e.message}`);
-            }
-        }
-        
-        log('未在任何文档中找到任务点元素');
-        return null;
-    }
-    
-    // 在单个文档中查找任务点元素
-    function findTaskElementInDocument(doc) {
-        // 首先尝试精确匹配你提供的结构
-        const exactMatch = doc.querySelector('div.ans-job-icon.ans-job-icon-clear[aria-label*="任务点"]');
-        if (exactMatch) {
-            log(`在文档中找到任务点元素 (精确选择器): class="${exactMatch.className}", aria-label="${exactMatch.getAttribute('aria-label')}", id="${exactMatch.id}"`);
-            return exactMatch;
-        }
-        
-        // 尝试属性选择器（最可靠的方式）
-        const byAriaLabel = doc.querySelector('[aria-label*="任务点未完成"], [aria-label*="任务点已完成"]');
-        if (byAriaLabel) {
-            log(`在文档中通过aria-label找到任务点元素: class="${byAriaLabel.className}", aria-label="${byAriaLabel.getAttribute('aria-label')}", id="${byAriaLabel.id}"`);
-            return byAriaLabel;
-        }
-        
-        // 尝试class包含匹配
-        const byClass = doc.querySelector('[class*="ans-job-icon"]');
-        if (byClass && byClass.getAttribute('aria-label') && byClass.getAttribute('aria-label').includes('任务点')) {
-            log(`在文档中通过class找到任务点元素: class="${byClass.className}", aria-label="${byClass.getAttribute('aria-label')}", id="${byClass.id}"`);
-            return byClass;
-        }
-        
-        // 如果没找到，列出文档中所有相关元素进行对比
-        log('在文档中未找到任务点元素，扫描所有相关元素...');
-        
-        const allJobIcons = doc.querySelectorAll('[class*="ans-job"]');
-        log(`在文档中找到 ${allJobIcons.length} 个包含 "ans-job" 的元素:`);
-        allJobIcons.forEach((icon, index) => {
-            const ariaLabel = icon.getAttribute('aria-label');
-            log(`  [${index}] tag="${icon.tagName}", class="${icon.className}", aria-label="${ariaLabel}", id="${icon.id}"`);
-        });
-        
-        // 扫描所有有aria-label的元素
-        const allLabeled = doc.querySelectorAll('[aria-label]');
-        log(`在文档中找到 ${allLabeled.length} 个有 aria-label 的元素:`);
-        allLabeled.forEach((el, index) => {
-            const ariaLabel = el.getAttribute('aria-label');
-            if (ariaLabel && ariaLabel.includes('任务点')) {
-                log(`  [任务点] tag="${el.tagName}", class="${el.className}", aria-label="${ariaLabel}", id="${el.id}"`);
-            }
-        });
-        
-        return null;
-    }
-    
-    // 查找下一节按钮（支持iframe嵌套）
-    function getNextButton() {
-        // 如果已经判断为最后一节，直接返回null
-        if (state.isLastSection) {
-            log('已判断为最后一节，跳过下一节按钮查找');
-            return null;
-        }
-        
-        // 先在主文档中查找
-        let button = findNextButtonInDocument(document);
-        if (button) {
-            return button;
-        }
-        
-        // 在所有同源iframe中递归查找
-        const iframes = document.querySelectorAll('iframe');
-        log(`扫描 ${iframes.length} 个iframe中的下一节按钮...`);
-        
-        for (let i = 0; i < iframes.length; i++) {
-            try {
-                const iframe = iframes[i];
-                const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
-                
-                if (iframeDoc) {
-                    button = findNextButtonInDocument(iframeDoc);
-                    if (button) {
-                        log(`在iframe[${i}]中找到下一节按钮 (src: ${iframe.src || '无src'})`);
-                        return button;
-                    }
-                    
-                    // 递归查找嵌套iframe
-                    const nestedIframes = iframeDoc.querySelectorAll('iframe');
-                    for (let j = 0; j < nestedIframes.length; j++) {
-                        try {
-                            const nestedIframe = nestedIframes[j];
-                            const nestedDoc = nestedIframe.contentDocument || nestedIframe.contentWindow?.document;
-                            
-                            if (nestedDoc) {
-                                button = findNextButtonInDocument(nestedDoc);
-                                if (button) {
-                                    log(`在嵌套iframe[${i}][${j}]中找到下一节按钮 (src: ${nestedIframe.src || '无src'})`);
-                                    return button;
-                                }
-                            }
-                        } catch (e) {
-                            log(`访问嵌套iframe[${i}][${j}]失败: ${e.message}`);
-                        }
-                    }
-                }
-            } catch (e) {
-                log(`访问iframe[${i}]失败: ${e.message}`);
-            }
-        }
-        
-        log('未在任何文档中找到可见的下一节按钮');
-        return null;
-    }
-    
-    // 在单个文档中查找下一节按钮
-    function findNextButtonInDocument(doc) {
-        const selectors = [
-            'button:contains("下一节")',
-            'button:contains("继续学习")',
-            '.next-btn',
-            '[class*="next"]',
-            'button[aria-label*="下一节"]',
-            'button[title*="下一节"]',
-            '#prevNextFocusNext' // 你提供的具体ID
-        ];
-        
-        for (let selector of selectors) {
-            try {
-                let element;
-                if (selector.includes(':contains')) {
-                    // 手动实现 :contains 选择器
-                    const text = selector.match(/:contains\("([^"]+)"\)/)[1];
-                    const allButtons = doc.querySelectorAll('button');
-                    element = Array.from(allButtons).find(btn => btn.textContent.includes(text));
-                } else {
-                    element = doc.querySelector(selector);
-                }
-                
-                if (element) {
-                    // 检查元素是否可见
-                    const isVisible = element.offsetParent !== null && 
-                                    window.getComputedStyle(element).display !== 'none' &&
-                                    window.getComputedStyle(element).visibility !== 'hidden';
-                    
-                    if (isVisible) {
-                        log(`在文档中找到可见的下一节按钮: ${selector}`);
-                        return element;
-                    } else {
-                        log(`在文档中找到下一节按钮但元素被隐藏: ${selector}, display=${window.getComputedStyle(element).display}, visibility=${window.getComputedStyle(element).visibility}`);
-                        // 继续查找其他选择器，不立即返回
-                    }
-                }
-            } catch (e) {
-                log(`在文档中查找按钮选择器 "${selector}" 失败: ${e.message}`);
-            }
-        }
-        
-        log('在文档中未找到可见的下一节按钮');
-        return null;
-    }
-    
-    // 检测视频是否卡住
-    function isVideoStuck(video) {
-        if (!video) {
-            log('视频元素不存在，跳过卡住检测');
-            return false;
-        }
-        
-        const currentTime = video.currentTime;
-        const duration = video.duration;
-        const paused = video.paused;
-        
-        log(`视频状态检测: currentTime=${currentTime.toFixed(2)}, duration=${duration.toFixed(2)}, paused=${paused}, _lastTime=${(video._lastTime || 0).toFixed(2)}`);
-        
-        // 如果视频在播放但时间没变化，认为卡住了
-        if (!paused && currentTime > 0 && currentTime < duration - 1) {
-            log(`视频正在播放且未到结尾，检查是否卡住...`);
-            
-            if (video._lastTime === currentTime) {
-                log(`视频时间未变化，可能卡住 (${currentTime.toFixed(2)})`);
-                if (!video._stuckStartTime) {
-                    video._stuckStartTime = Date.now();
-                    log(`开始记录卡住时间: ${new Date(video._stuckStartTime).toLocaleTimeString()}`);
-                } else {
-                    const stuckDuration = Date.now() - video._stuckStartTime;
-                    log(`已卡住 ${stuckDuration}ms，阈值 ${CONFIG.videoStuckTime}ms`);
-                    if (stuckDuration > CONFIG.videoStuckTime) {
-                        log(`视频确认卡住！持续时间超过阈值`);
-                        return true;
-                    }
-                }
-            } else {
-                if (video._stuckStartTime) {
-                    log(`视频时间已变化: ${(video._lastTime || 0).toFixed(2)} -> ${currentTime.toFixed(2)}，重置卡住检测`);
-                } else {
-                    log(`视频正常播放，时间从 ${(video._lastTime || 0).toFixed(2)} 到 ${currentTime.toFixed(2)}`);
-                }
-                video._lastTime = currentTime;
-                video._stuckStartTime = null;
-            }
-        } else {
-            if (paused) {
-                log(`视频已暂停，跳过卡住检测`);
-            } else if (currentTime <= 0) {
-                log(`视频尚未开始播放 (currentTime=${currentTime.toFixed(2)})，跳过卡住检测`);
-            } else if (currentTime >= duration - 1) {
-                log(`视频已接近结尾 (currentTime=${currentTime.toFixed(2)}/${duration.toFixed(2)})，跳过卡住检测`);
-            }
-            // 重置状态
-            video._lastTime = currentTime;
-            video._stuckStartTime = null;
-        }
-        
-        return false;
-    }
-    
-    // 点击进度条最后位置
-    function clickProgressEnd(video) {
-        if (!video) {
-            log('视频元素不存在，无法跳转');
-            return;
-        }
-        
-        const duration = video.duration;
-        const currentTime = video.currentTime;
-        
-        log(`尝试跳转到视频结尾: currentTime=${currentTime.toFixed(2)} -> duration=${duration.toFixed(2)}`);
-        
-        if (duration > 0) {
-            try {
-                // 直接设置currentTime到接近结尾
-                video.currentTime = duration - 0.1;
-                log(`已跳转到视频结尾: ${(duration - 0.1).toFixed(2)}`);
-                
-                // 验证跳转是否成功
-                setTimeout(() => {
-                    const newTime = video.currentTime;
-                    log(`跳转验证: 新时间=${newTime.toFixed(2)}，目标=${(duration - 0.1).toFixed(2)}`);
-                    if (Math.abs(newTime - (duration - 0.1)) < 0.5) {
-                        log('跳转成功！');
-                    } else {
-                        log('跳转可能失败，时间未达到目标位置');
-                    }
-                }, 500);
-            } catch (error) {
-                log(`跳转失败: ${error.message}`);
-            }
-        } else {
-            log('视频时长无效，无法跳转');
-        }
-    }
-    
-    // 检查任务点状态
-    function isTaskCompleted(taskElement) {
-        if (!taskElement) {
-            log('任务点元素不存在，视为已完成');
-            return true; // 不存在视为已完成
-        }
-        
-        const ariaLabel = taskElement.getAttribute('aria-label');
-        const className = taskElement.className;
-        const id = taskElement.id;
-        
-        log(`任务点状态检测:`);
-        log(`  元素: ${taskElement.tagName}#${id}`);
-        log(`  class: "${className}"`);
-        log(`  aria-label: "${ariaLabel}"`);
-        
-        // 更精确的状态判断
-        let result = false;
-        if (ariaLabel) {
-            if (ariaLabel.includes('已完成')) {
-                result = true;
-                log(`  → 状态: 已完成 (aria-label包含"已完成")`);
-            } else if (ariaLabel.includes('未完成')) {
-                result = false;
-                log(`  → 状态: 未完成 (aria-label包含"未完成")`);
-            } else {
-                log(`  → 状态: 未知 (aria-label不包含"已完成"或"未完成")`);
-            }
-        } else {
-            log(`  → 状态: 未知 (无aria-label属性)`);
-        }
-        
-        // 检查class是否包含完成状态的标识
-        if (className.includes('finish') || className.includes('complete')) {
-            result = true;
-            log(`  → 额外检查: class包含完成标识，状态设为已完成`);
-        }
-        
-        return result;
-    }
-    
-    // 安全点击元素
-    function safeClick(element) {
-        if (element && element.click) {
-            element.click();
-            log('已点击元素');
-            return true;
-        }
-        return false;
-    }
-    
-    // 检测是否为章节测试页面
-    function isChapterTest() {
-        const selectors = [
-            '.newTestTitle',
-            '.TestTitle_name',
-            '[class*="TestTitle_name"]',
-            '[class*="newTestTitle"]',
-            '[class*="testTit_status"]',
-            'div.fl.TestTitle_name',
-            'div.TestTitle_name'
-        ];
-        
-        function checkInDocument(doc, location) {
-            for (const selector of selectors) {
-                try {
-                    const elements = doc.querySelectorAll(selector);
-                    if (elements.length > 0) {
-                        log(`[${location}] 找到 ${elements.length} 个元素: selector="${selector}"`);
-                    }
-                    
-                    for (const el of elements) {
-                        const text = el.textContent?.trim() || '';
-                        const className = el.className || '';
-                        
-                        if (text.includes('章节测验') || text.includes('章节测试') || text.includes('测验')) {
-                            log(`[${location}] 检测到章节测验: text="${text}", class="${className}"`);
-                            return true;
-                        }
-                        
-                        if (className.includes('TestTitle_name') && text.includes('章节')) {
-                            log(`[${location}] 检测到章节测验(通过class): text="${text}", class="${className}"`);
-                            return true;
-                        }
-                    }
-                } catch (e) {
-                    log(`[${location}] 选择器 ${selector} 查询失败: ${e.message}`);
-                }
-            }
-            
-            const testStatusElements = doc.querySelectorAll('[class*="testTit_status"]');
-            for (const el of testStatusElements) {
-                const parentText = el.parentElement?.textContent?.trim() || '';
-                if (parentText.includes('章节测验') || parentText.includes('章节测试')) {
-                    log(`[${location}] 通过testTit_status检测到章节测验: "${parentText}"`);
-                    return true;
-                }
-            }
-            
-            return false;
-        }
-        
-        if (checkInDocument(document, '主文档')) {
-            return true;
-        }
-        
-        function checkIframesRecursive(doc, depth) {
-            if (depth > 3) return false;
-            
-            const iframes = doc.querySelectorAll('iframe');
-            if (iframes.length > 0) {
-                log(`[递归depth${depth}] 找到 ${iframes.length} 个iframe`);
-            }
-            
-            for (let i = 0; i < iframes.length; i++) {
-                try {
-                    const iframe = iframes[i];
-                    const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
-                    
-                    if (iframeDoc) {
-                        if (checkInDocument(iframeDoc, `iframe[${i}]`)) {
-                            return true;
-                        }
-                        if (checkIframesRecursive(iframeDoc, depth + 1)) {
-                            return true;
-                        }
-                    }
-                } catch (e) {
-                    log(`访问iframe[${i}]失败: ${e.message}`);
-                }
-            }
-            return false;
-        }
-        
-        return checkIframesRecursive(document, 0);
-    }
-    
-    // 主检测循环
-    function mainCheck() {
-        const now = Date.now();
-        if (now < state.skipCheckUntil) {
-            log(`等待iframe加载中，剩余 ${Math.ceil((state.skipCheckUntil - now) / 1000)} 秒...`);
-            return;
-        }
-        
-        if (state.isLastSection) {
-            log('检测到最后一节课程，自动暂停检测循环');
-            log('如需继续检测，请刷新页面或点击控制面板的"开始"按钮');
-            
-            const statusElement = document.getElementById('status');
-            const toggleBtn = document.getElementById('toggleBtn');
-            if (statusElement) {
-                statusElement.textContent = '已暂停(最后一节)';
-            }
-            if (toggleBtn) {
-                toggleBtn.textContent = '开始';
-            }
-            
-            if (window.autoStudyInterval) {
-                clearInterval(window.autoStudyInterval);
-                window.autoStudyInterval = null;
-            }
-            
-            return;
-        }
-        
-        log('=== 开始新的检测循环 ===');
-        
-        // 检测章节测试并跳过
-        if (CONFIG.enableSkipChapterTest && isChapterTest()) {
-            log('检测到章节测验，尝试跳过...');
-            const nextButton = getNextButton();
-            if (nextButton) {
-                state.consecutiveNoButtonCount = 0;
-                state.isLastSection = false;
-                log('章节测验页面，点击下一节跳过');
-                safeClick(nextButton);
-                state.skipCheckUntil = Date.now() + CONFIG.iframeLoadDelay;
-                log(`已点击下一节，等待 ${CONFIG.iframeLoadDelay / 1000} 秒让iframe加载...`);
-            } else {
-                state.consecutiveNoButtonCount++;
-                if (state.consecutiveNoButtonCount >= CONFIG.maxConsecutiveNoButton) {
-                    state.isLastSection = true;
-                    log('章节测验页面未找到下一节按钮，判断为最后一节');
-                }
-            }
-            return;
-        }
-        
-        const video = getVideoElement();
-        const task = getTaskElement();
-        const nextButton = getNextButton();
-        
-        log(`视频元素: ${video ? '存在' : '不存在'}`);
-        log(`任务点元素: ${task ? '存在' : '不存在'}`);
-        log(`下一节按钮: ${nextButton ? '存在' : '不存在'}`);
-        
-        // 处理视频卡住
-        if (CONFIG.enableVideoStuckCheck && video) {
-            log('开始检测视频是否卡住...');
-            if (isVideoStuck(video)) {
-                log('检测到视频卡住，尝试跳转');
-                clickProgressEnd(video);
-            } else {
-                log('视频未检测到卡住');
-            }
-        } else {
-            if (!CONFIG.enableVideoStuckCheck) {
-                log('视频防卡住功能已禁用，跳过检测');
-            } else {
-                log('视频元素不存在，跳过卡住检测');
-            }
-        }
-        
-        // 检查任务点完成并点击下一节
-        if (CONFIG.enableAutoNext) {
-            log('开始检测任务点状态...');
-            const taskCompleted = isTaskCompleted(task);
-            log(`任务点检测结果: ${taskCompleted ? '已完成' : '未完成'}`);
-            
-            if (taskCompleted) {
-                if (nextButton) {
-                    state.consecutiveNoButtonCount = 0;
-                    state.isLastSection = false;
-                    
-                    log('任务点已完成，准备点击下一节');
-                    safeClick(nextButton);
-                    state.skipCheckUntil = Date.now() + CONFIG.iframeLoadDelay;
-                    log(`已点击下一节，等待 ${CONFIG.iframeLoadDelay / 1000} 秒让iframe加载...`);
-                } else {
-                    state.consecutiveNoButtonCount++;
-                    
-                    if (state.consecutiveNoButtonCount >= CONFIG.maxConsecutiveNoButton) {
-                        state.isLastSection = true;
-                        log(`连续${CONFIG.maxConsecutiveNoButton}次未找到下一节按钮，判断为最后一节，停止查找`);
-                    } else {
-                        log(`任务点已完成，但未找到下一节按钮 (${state.consecutiveNoButtonCount}/${CONFIG.maxConsecutiveNoButton})`);
-                    }
-                }
-            } else {
-                state.consecutiveNoButtonCount = 0;
-                state.isLastSection = false;
-                log('任务点未完成，等待中...');
-            }
-        } else {
-            log('自动下一行功能已禁用，跳过检测');
-        }
-        
-        log('=== 检测循环结束 ===');
-        
-        // 显示iframe扫描统计
-        const iframeStats = getIframeStats();
-        if (iframeStats.total > 0) {
-            log(`iframe扫描统计: 总共${iframeStats.total}个，可访问${iframeStats.accessible}个，跨域${iframeStats.crossOrigin}个`);
-        }
-        
-        // 显示状态信息
-        if (state.isLastSection) {
-            log('当前状态：最后一节课程，已停止查找下一节按钮');
-        } else if (state.consecutiveNoButtonCount > 0) {
-            log(`当前状态：连续${state.consecutiveNoButtonCount}次未找到下一节按钮`);
-        }
-    }
-    
-    // 获取iframe统计信息
-    function getIframeStats() {
-        const stats = {
-            total: 0,
-            accessible: 0,
-            crossOrigin: 0
-        };
-        
-        const iframes = document.querySelectorAll('iframe');
-        stats.total = iframes.length;
-        
-        for (let iframe of iframes) {
-            try {
-                const iframeDoc = iframe.contentDocument || iframe.contentWindow?.document;
-                if (iframeDoc) {
-                    stats.accessible++;
-                }
-            } catch (e) {
-                stats.crossOrigin++;
-            }
-        }
-        
-        return stats;
-    }
-    
-    // 添加控制面板
-    function addControlPanel() {
-        const panel = document.createElement('div');
-        panel.id = 'auto-study-panel';
-        panel.style.cssText = `
-            position: fixed;
-            top: 10px;
-            right: 10px;
-            background: rgba(0,0,0,0.8);
-            color: white;
-            padding: 10px;
-            border-radius: 5px;
-            font-size: 12px;
-            z-index: 9999;
-            font-family: monospace;
-        `;
-        
-        panel.innerHTML = `
-            <div><strong>自动学习助手</strong></div>
-            <div>状态: <span id="status">${CONFIG.isRunning ? '运行中' : '已暂停'}</span></div>
-            <div style="margin-top: 5px;">
-                <input type="checkbox" id="videoStuckCheck" ${CONFIG.enableVideoStuckCheck ? 'checked' : ''}>
-                <label for="videoStuckCheck">视频防卡住</label>
-            </div>
-            <div>
-                <input type="checkbox" id="autoNextCheck" ${CONFIG.enableAutoNext ? 'checked' : ''}>
-                <label for="autoNextCheck">自动下一节</label>
-            </div>
-            <div>
-                <input type="checkbox" id="skipChapterTestCheck" ${CONFIG.enableSkipChapterTest ? 'checked' : ''}>
-                <label for="skipChapterTestCheck">跳过章节测验</label>
-            </div>
-            <button id="toggleBtn" style="margin-top: 5px; padding: 2px 8px;">${CONFIG.isRunning ? '暂停' : '开始'}</button>
-        `;
-        
-        document.body.appendChild(panel);
-        
-        let isRunning = CONFIG.isRunning;
-        
-        function updateStatus(running) {
-            document.getElementById('status').textContent = running ? '运行中' : '已暂停';
-            document.getElementById('toggleBtn').textContent = running ? '暂停' : '开始';
-        }
-        
-        function saveAllSettings() {
-            saveSettings({
+
+    function saveSettings() {
+        try {
+            GM_setValue('settings_v2', JSON.stringify({
                 enableVideoStuckCheck: CONFIG.enableVideoStuckCheck,
                 enableAutoNext: CONFIG.enableAutoNext,
-                enableSkipChapterTest: CONFIG.enableSkipChapterTest,
-                isRunning: isRunning
-            });
+                isRunning: CONFIG.isRunning
+            }));
+        } catch (e) {
+            console.log('[课程助手] 保存设置失败:', e);
         }
-        
-        document.getElementById('toggleBtn').addEventListener('click', function() {
-            isRunning = !isRunning;
-            CONFIG.isRunning = isRunning;
-            updateStatus(isRunning);
-            saveAllSettings();
-            
-            if (isRunning) {
-                state.isLastSection = false;
-                state.consecutiveNoButtonCount = 0;
-                window.autoStudyInterval = setInterval(mainCheck, CONFIG.checkInterval);
-                log('用户手动重新开始检测');
-            } else {
-                if (window.autoStudyInterval) {
-                    clearInterval(window.autoStudyInterval);
-                    window.autoStudyInterval = null;
+    }
+
+    const saved = loadSettings();
+    if (saved) {
+        if (typeof saved.enableVideoStuckCheck === 'boolean') CONFIG.enableVideoStuckCheck = saved.enableVideoStuckCheck;
+        if (typeof saved.enableAutoNext === 'boolean') CONFIG.enableAutoNext = saved.enableAutoNext;
+        if (typeof saved.isRunning === 'boolean') CONFIG.isRunning = saved.isRunning;
+    }
+
+    // ---------- 运行状态 ----------
+    const state = {
+        skipUntil: 0,
+        noButtonCount: 0,
+        isLastSection: false,
+        lastVideo: null,
+        lastNotice: null,
+        lastNextBtn: null,
+        clickedCount: 0
+    };
+
+    function log(msg) {
+        if (CONFIG.debug) console.log('[课程助手] ' + msg);
+    }
+
+    // ---------- 通用工具 ----------
+    function isVisible(el, doc) {
+        if (!el) return false;
+        const win = doc.defaultView || window;
+        let style;
+        try { style = win.getComputedStyle(el); } catch (e) { return false; }
+        if (!style || style.display === 'none' || style.visibility === 'hidden') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+
+    function safeClick(el) {
+        if (!el) return false;
+        try {
+            if (typeof el.click === 'function') el.click();
+            else el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            return true;
+        } catch (e) {
+            log('点击失败: ' + e.message);
+            return false;
+        }
+    }
+
+    // 在当前文档及其同源 iframe 中递归查找，返回第一个命中的结果
+    function searchAllFrames(searchFn) {
+        function walk(doc, depth, path) {
+            try {
+                const hit = searchFn(doc, path);
+                if (hit) return hit;
+            } catch (e) {
+                log(path + ' 查找异常: ' + e.message);
+            }
+            if (depth >= CONFIG.maxFrameDepth) return null;
+
+            let frames = [];
+            try { frames = Array.from(doc.querySelectorAll('iframe, frame')); } catch (e) { }
+            for (let i = 0; i < frames.length; i++) {
+                let childDoc = null;
+                try {
+                    childDoc = frames[i].contentDocument ||
+                        (frames[i].contentWindow && frames[i].contentWindow.document);
+                } catch (e) {
+                    log('跳过跨域 iframe ' + path + '/iframe[' + i + ']');
+                    continue;
                 }
-                log('用户手动暂停检测');
+                if (childDoc) {
+                    const hit = walk(childDoc, depth + 1, path + '/iframe[' + i + ']');
+                    if (hit) return hit;
+                }
+            }
+            return null;
+        }
+        return walk(document, 0, '主页面');
+    }
+
+    // ---------- 元素查找 ----------
+    function findVideo(doc, path) {
+        const videos = Array.from(doc.querySelectorAll('video'));
+        for (const v of videos) {
+            if (isVisible(v, doc)) {
+                log(path + ' 找到视频元素');
+                return v;
+            }
+        }
+        return null;
+    }
+
+    // 找“学习完成”提示：取文字最短的可见元素，尽量定位到弹窗本身而不是 body
+    function findCompletionNotice(doc, path) {
+        const candidates = Array.from(
+            doc.querySelectorAll('div, span, p, h1, h2, h3, h4, strong, section')
+        );
+        let best = null;
+        let bestLen = Infinity;
+        for (const el of candidates) {
+            const text = (el.innerText || el.textContent || '').trim();
+            if (!text || text.length > 80) continue;
+            if (!CONFIG.completionKeywords.some(k => text.includes(k))) continue;
+            if (!isVisible(el, doc)) continue;
+            if (text.length < bestLen) {
+                best = el;
+                bestLen = text.length;
+            }
+        }
+        if (best) log(path + ' 找到完成提示: "' + (best.innerText || best.textContent).trim() + '"');
+        return best;
+    }
+
+    // 找“下一节”按钮：先在 button/a 中按精确文字匹配，再兜底到 div/span
+    function findNextButton(doc, path) {
+        function pick(selectorList) {
+            let best = null;
+            let bestLen = Infinity;
+            for (const el of Array.from(doc.querySelectorAll(selectorList))) {
+                const text = (el.innerText || el.textContent || el.value || '').trim();
+                if (!text || text.length > 20) continue;
+                if (!CONFIG.nextKeywords.some(k => text === k || text.includes(k))) continue;
+                if (!isVisible(el, doc)) continue;
+                if (text.length < bestLen) {
+                    best = el;
+                    bestLen = text.length;
+                }
+            }
+            return best;
+        }
+
+        let btn = pick('button, a, [role="button"], input[type="button"], input[type="submit"]');
+        if (!btn) btn = pick('div, span, li');
+        if (btn) log(path + ' 找到下一节按钮: "' + (btn.innerText || btn.textContent || btn.value || '').trim() + '"');
+        return btn;
+    }
+
+    // ---------- 视频状态 ----------
+    function isVideoCompleted(video) {
+        if (!video) return false;
+        try {
+            if (video.ended) return true;
+            if (video.duration > 0 && video.currentTime >= video.duration - CONFIG.videoEndThreshold) return true;
+        } catch (e) { }
+        return false;
+    }
+
+    function isVideoStuck(video) {
+        if (!video || video.paused) return false;
+        let duration = 0;
+        try { duration = video.duration; } catch (e) { }
+        if (!duration || !isFinite(duration)) return false;
+        if (video.currentTime <= 0 || video.currentTime >= duration - CONFIG.videoEndThreshold) return false;
+
+        const now = Date.now();
+        if (video._wbLastTime === video.currentTime) {
+            if (!video._wbStuckAt) {
+                video._wbStuckAt = now;
+                return false;
+            }
+            const stuck = now - video._wbStuckAt;
+            log('视频疑似卡住 ' + stuck + 'ms');
+            return stuck >= CONFIG.videoStuckTime;
+        }
+        video._wbLastTime = video.currentTime;
+        video._wbStuckAt = null;
+        return false;
+    }
+
+    function seekToEnd(video) {
+        try {
+            const d = video.duration;
+            if (d > 0) {
+                video.currentTime = d - CONFIG.videoEndThreshold;
+                log('已跳到视频结尾附近');
+            }
+        } catch (e) {
+            log('跳转结尾失败: ' + e.message);
+        }
+    }
+
+    // ---------- 控制面板 ----------
+    function ensurePanel() {
+        let panel = document.getElementById('wb-course-panel');
+        if (panel) return panel;
+
+        panel = document.createElement('div');
+        panel.id = 'wb-course-panel';
+        panel.style.cssText = [
+            'position:fixed', 'bottom:12px', 'right:12px', 'width:210px',
+            'background:rgba(24,26,32,0.88)', 'color:#fff', 'padding:10px',
+            'border-radius:8px', 'font-size:12px', 'line-height:1.6',
+            'z-index:2147483000', 'font-family:system-ui,sans-serif',
+            'box-shadow:0 2px 10px rgba(0,0,0,0.3)'
+        ].join(';');
+
+        panel.innerHTML =
+            '<div style="font-weight:bold;margin-bottom:4px">课程自动下一集</div>' +
+            '<div id="wb-status">状态: ' + (CONFIG.isRunning ? '运行中' : '已暂停') + '</div>' +
+            '<div id="wb-found" style="color:#9fe0a0">视频:- 完成提示:- 按钮:-</div>' +
+            '<div style="margin:4px 0">' +
+            '<label><input type="checkbox" id="wb-stuck" ' + (CONFIG.enableVideoStuckCheck ? 'checked' : '') + '> 防卡住</label> ' +
+            '<label><input type="checkbox" id="wb-next" ' + (CONFIG.enableAutoNext ? 'checked' : '') + '> 自动下一节</label>' +
+            '</div>' +
+            '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
+            '<button id="wb-toggle" style="flex:1">' + (CONFIG.isRunning ? '暂停' : '继续') + '</button>' +
+            '<button id="wb-test" style="flex:1">立即检测</button>' +
+            '</div>' +
+            '<div style="display:flex;gap:4px;margin-top:4px">' +
+            '<button id="wb-click" style="flex:1">手动下一节</button>' +
+            '</div>';
+
+        (document.body || document.documentElement).appendChild(panel);
+
+        document.getElementById('wb-toggle').addEventListener('click', function () {
+            CONFIG.isRunning = !CONFIG.isRunning;
+            if (CONFIG.isRunning) {
+                state.isLastSection = false;
+                state.noButtonCount = 0;
+                state.skipUntil = 0;
+            }
+            this.textContent = CONFIG.isRunning ? '暂停' : '继续';
+            saveSettings();
+            renderStatus();
+            log('用户切换为' + (CONFIG.isRunning ? '运行' : '暂停'));
+        });
+
+        document.getElementById('wb-test').addEventListener('click', function () {
+            log('=== 手动检测 ===');
+            state.skipUntil = 0;
+            mainCheck();
+        });
+
+        document.getElementById('wb-click').addEventListener('click', function () {
+            const btn = searchAllFrames(findNextButton);
+            if (btn) {
+                safeClick(btn);
+                state.skipUntil = Date.now() + CONFIG.afterClickDelay;
+                log('手动点击了下一节');
+            } else {
+                log('没找到“下一节”按钮，可检查 CONFIG.nextKeywords');
+                alert('没找到“下一节”按钮。请按 F12 打开控制台看日志，或把页面截图发给 WorkBuddy。');
             }
         });
-        
-        document.getElementById('videoStuckCheck').addEventListener('change', function() {
+
+        document.getElementById('wb-stuck').addEventListener('change', function () {
             CONFIG.enableVideoStuckCheck = this.checked;
-            saveAllSettings();
-            log(`视频防卡住功能已${this.checked ? '启用' : '禁用'}`);
+            saveSettings();
+            log('防卡住已' + (this.checked ? '开启' : '关闭'));
         });
-        
-        document.getElementById('autoNextCheck').addEventListener('change', function() {
+
+        document.getElementById('wb-next').addEventListener('change', function () {
             CONFIG.enableAutoNext = this.checked;
-            saveAllSettings();
-            log(`自动下一行功能已${this.checked ? '启用' : '禁用'}`);
+            saveSettings();
+            log('自动下一节已' + (this.checked ? '开启' : '关闭'));
         });
-        
-        document.getElementById('skipChapterTestCheck').addEventListener('change', function() {
-            CONFIG.enableSkipChapterTest = this.checked;
-            saveAllSettings();
-            log(`跳过章节测验功能已${this.checked ? '启用' : '禁用'}`);
-        });
-        
-        if (isRunning) {
-            window.autoStudyInterval = setInterval(mainCheck, CONFIG.checkInterval);
-        }
-        updateStatus(isRunning);
-        
-        log('自动学习助手已启动，检测间隔：' + CONFIG.checkInterval + 'ms');
-        log('最后一节检测阈值：连续' + CONFIG.maxConsecutiveNoButton + '次未找到下一节按钮');
-        log('运行状态: ' + (isRunning ? '运行中' : '已暂停'));
+
+        return panel;
     }
-    
-    // 页面加载完成后初始化
-    function init() {
-        log('自动学习助手初始化');
-        
-        if (document.readyState === 'complete') {
-            setTimeout(addControlPanel, 500);
+
+    function renderStatus() {
+        const statusEl = document.getElementById('wb-status');
+        const foundEl = document.getElementById('wb-found');
+        if (!statusEl || !foundEl) return;
+
+        let status = CONFIG.isRunning ? '运行中' : '已暂停';
+        if (state.isLastSection) status = '已暂停(疑似最后一节)';
+        statusEl.textContent = '状态: ' + status + ' | 已点' + state.clickedCount + '次';
+        foundEl.textContent =
+            '视频:' + (state.lastVideo ? '有' : '-') +
+            ' 完成:' + (state.lastNotice ? '有' : '-') +
+            ' 按钮:' + (state.lastNextBtn ? '有' : '-');
+    }
+
+    // ---------- 主循环 ----------
+    function mainCheck() {
+        if (!CONFIG.isRunning) {
+            renderStatus();
+            return;
+        }
+
+        const now = Date.now();
+        if (now < state.skipUntil) {
+            log('等待页面加载中...');
+            return;
+        }
+
+        log('=== 开始检测 ===');
+        const video = searchAllFrames(findVideo);
+        const notice = searchAllFrames(findCompletionNotice);
+        const nextBtn = searchAllFrames(findNextButton);
+
+        state.lastVideo = video;
+        state.lastNotice = notice;
+        state.lastNextBtn = nextBtn;
+        renderStatus();
+
+        // 防卡住
+        if (CONFIG.enableVideoStuckCheck && video && !isVideoCompleted(video)) {
+            if (isVideoStuck(video)) seekToEnd(video);
+        }
+
+        if (!CONFIG.enableAutoNext) {
+            log('自动下一节已关闭');
+            return;
+        }
+
+        // “完成提示”出现，或视频已播完，就算本节课结束
+        const completed = !!notice || isVideoCompleted(video);
+
+        if (completed && nextBtn) {
+            if (safeClick(nextBtn)) {
+                state.clickedCount++;
+                state.noButtonCount = 0;
+                state.skipUntil = Date.now() + CONFIG.afterClickDelay;
+                log('已点击“下一节”，本轮共点击 ' + state.clickedCount + ' 次');
+            }
+        } else if (completed && !nextBtn) {
+            state.noButtonCount++;
+            log('已完成但没找到下一节按钮 (' + state.noButtonCount + '/' + CONFIG.maxConsecutiveNoButton + ')');
+            if (state.noButtonCount >= CONFIG.maxConsecutiveNoButton) {
+                state.isLastSection = true;
+                CONFIG.isRunning = false;
+                saveSettings();
+                log('疑似最后一节，已自动暂停');
+                renderStatus();
+            }
         } else {
-            window.addEventListener('load', function() {
-                setTimeout(addControlPanel, 500);
-            });
+            state.noButtonCount = 0;
+            log('本节尚未播完，等待中');
         }
     }
-    
+
+    // ---------- 启动 ----------
+    function init() {
+        log('课程自动下一集助手 v2.0 已启动');
+        log('匹配任意网站；完成关键词: ' + CONFIG.completionKeywords.join(' / '));
+        log('下一节关键词: ' + CONFIG.nextKeywords.join(' / '));
+
+        function boot() {
+            setTimeout(function () {
+                ensurePanel();
+                if (CONFIG.isRunning) {
+                    window.wbCourseTimer = setInterval(mainCheck, CONFIG.checkInterval);
+                }
+                renderStatus();
+            }, 800);
+        }
+
+        if (document.readyState === 'complete') boot();
+        else window.addEventListener('load', boot);
+    }
+
     init();
-    
 })();
