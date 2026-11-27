@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         课程自动下一集助手（通用版）
 // @namespace    http://tampermonkey.net/
-// @version      2.1
-// @description  视频播完弹出“下一节”时自动点击，支持任意课程平台（含 iframe）。仅在检测到视频的页面工作，带防卡住与控制面板。Fork 自 E7G/ocs-helper (MIT)
+// @version      2.2
+// @description  视频播完自动点“下一节”，并自动播放新视频；支持任意课程平台（含 iframe）。Fork 自 E7G/ocs-helper (MIT)
 // @author       E7G (原作者) / WorkBuddy (通用化改造)
 // @match        *://*/*
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @updateURL    https://raw.githubusercontent.com/LCJ1108/ocs-helper/main/auto-study-helper.user.js
+// @downloadURL  https://raw.githubusercontent.com/LCJ1108/ocs-helper/main/auto-study-helper.user.js
 // ==/UserScript==
 
 (function () {
@@ -35,6 +37,7 @@
         // 以下为控制面板开关
         enableVideoStuckCheck: true,
         enableAutoNext: true,
+        enableAutoPlay: true,        // 切到下一节后自动点播放
         isRunning: true
     };
     /* ==================================================================== */
@@ -55,6 +58,7 @@
             GM_setValue('settings_v2', JSON.stringify({
                 enableVideoStuckCheck: CONFIG.enableVideoStuckCheck,
                 enableAutoNext: CONFIG.enableAutoNext,
+                enableAutoPlay: CONFIG.enableAutoPlay,
                 isRunning: CONFIG.isRunning
             }));
         } catch (e) {
@@ -66,6 +70,7 @@
     if (saved) {
         if (typeof saved.enableVideoStuckCheck === 'boolean') CONFIG.enableVideoStuckCheck = saved.enableVideoStuckCheck;
         if (typeof saved.enableAutoNext === 'boolean') CONFIG.enableAutoNext = saved.enableAutoNext;
+        if (typeof saved.enableAutoPlay === 'boolean') CONFIG.enableAutoPlay = saved.enableAutoPlay;
         if (typeof saved.isRunning === 'boolean') CONFIG.isRunning = saved.isRunning;
     }
 
@@ -254,6 +259,41 @@
         }
     }
 
+    // 自动播放：切到下一节后视频常处于暂停态，尝试播放；被浏览器拦截则先静音再试
+    function ensurePlaying(video) {
+        if (!video) return;
+        let paused = false;
+        try { paused = video.paused; } catch (e) { return; }
+        if (!paused) return;                       // 已经在播，不动
+        if (isVideoCompleted(video)) return;       // 已播完，不用播
+
+        // 避免和“手动点下一节”后的加载等待冲突，但等待期结束后由主循环持续尝试
+        log('视频处于暂停态，尝试自动播放');
+        try {
+            const p = video.play();
+            if (p && typeof p.catch === 'function') {
+                p.then(function () {
+                    log('自动播放成功');
+                }).catch(function (err) {
+                    log('直接播放被拦截: ' + (err && err.name ? err.name : err));
+                    // 兜底：静音后再播（浏览器允许静音自动播放）
+                    try {
+                        video.muted = true;
+                        const p2 = video.play();
+                        if (p2 && typeof p2.catch === 'function') {
+                            p2.then(function () { log('静音自动播放成功'); })
+                              .catch(function (e2) { log('静音播放也失败: ' + (e2 && e2.name ? e2.name : e2)); });
+                        }
+                    } catch (e2) {
+                        log('静音播放异常: ' + e2.message);
+                    }
+                });
+            }
+        } catch (e) {
+            log('调用 play() 异常: ' + e.message);
+        }
+    }
+
     // ---------- 控制面板 ----------
     function ensurePanel() {
         let panel = document.getElementById('wb-course-panel');
@@ -276,6 +316,9 @@
             '<div style="margin:4px 0">' +
             '<label><input type="checkbox" id="wb-stuck" ' + (CONFIG.enableVideoStuckCheck ? 'checked' : '') + '> 防卡住</label> ' +
             '<label><input type="checkbox" id="wb-next" ' + (CONFIG.enableAutoNext ? 'checked' : '') + '> 自动下一节</label>' +
+            '</div>' +
+            '<div style="margin:4px 0">' +
+            '<label><input type="checkbox" id="wb-play" ' + (CONFIG.enableAutoPlay ? 'checked' : '') + '> 自动播放新视频</label>' +
             '</div>' +
             '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
             '<button id="wb-toggle" style="flex:1">' + (CONFIG.isRunning ? '暂停' : '继续') + '</button>' +
@@ -330,6 +373,12 @@
             log('自动下一节已' + (this.checked ? '开启' : '关闭'));
         });
 
+        document.getElementById('wb-play').addEventListener('change', function () {
+            CONFIG.enableAutoPlay = this.checked;
+            saveSettings();
+            log('自动播放已' + (this.checked ? '开启' : '关闭'));
+        });
+
         return panel;
     }
 
@@ -358,10 +407,6 @@
         }
 
         const now = Date.now();
-        if (now < state.skipUntil) {
-            log('等待页面加载中...');
-            return;
-        }
 
         log('=== 开始检测 ===');
         const video = searchAllFrames(findVideo);
@@ -375,6 +420,17 @@
         // 这样在 GitHub 代码页等没有视频的页面，脚本不会误把源码里的“下一节”当按钮点击。
         if (!video) {
             log('页面没有可见视频元素，跳过（防止在无关页面误点）');
+            return;
+        }
+
+        // 自动播放：切到下一节后若视频是暂停的，尝试播放（放在等待期之前，尽早触发）
+        if (CONFIG.enableAutoPlay) {
+            ensurePlaying(video);
+        }
+
+        // 检测到下一节刚点过、页面还在加载时，后面的“判断完成”先跳过，避免误判
+        if (now < state.skipUntil) {
+            log('等待页面加载中...');
             return;
         }
 
@@ -422,7 +478,7 @@
 
     // ---------- 启动 ----------
     function init() {
-        log('课程自动下一集助手 v2.1 已启动');
+        log('课程自动下一集助手 v2.2 已启动');
         log('匹配任意网站；完成关键词: ' + CONFIG.completionKeywords.join(' / '));
         log('下一节关键词: ' + CONFIG.nextKeywords.join(' / '));
 
