@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         课程自动下一集助手（通用版）
 // @namespace    http://tampermonkey.net/
-// @version      2.2
-// @description  视频播完自动点“下一节”，并自动播放新视频；支持任意课程平台（含 iframe）。Fork 自 E7G/ocs-helper (MIT)
+// @version      2.3
+// @description  视频播完自动点“下一节”，并自动播放新视频；校验课程是否真的切换，防止跨专题时无效连点。Fork 自 E7G/ocs-helper (MIT)
 // @author       E7G (原作者) / WorkBuddy (通用化改造)
 // @match        *://*/*
 // @grant        GM_setValue
@@ -18,7 +18,9 @@
     const CONFIG = {
         checkInterval: 2000,          // 检测间隔（毫秒）
         videoStuckTime: 8000,         // 视频卡住多少毫秒后跳到结尾
-        afterClickDelay: 4000,        // 点完“下一节”后等待加载的时间
+        afterClickDelay: 8000,        // 点完“下一节”后等待加载的时间（跨专题加载慢，放宽到 8 秒）
+        switchVerifyDelay: 12000,     // 点击后多长时间校验课程是否真的切换
+        maxInvalidClicks: 2,          // 连续几次点击后课程没变就自动暂停（防止疯涨）
         maxConsecutiveNoButton: 6,    // 连续几次找不到按钮就判定为最后一节
         maxFrameDepth: 3,             // iframe 最大递归深度
         videoEndThreshold: 1.5,       // 距离结尾小于该秒数视为播完
@@ -82,7 +84,12 @@
         lastVideo: null,
         lastNotice: null,
         lastNextBtn: null,
-        clickedCount: 0
+        clickedCount: 0,
+        pendingClick: null,      // {time, fromLesson, clickText} 点击后待校验
+        invalidClickCount: 0,    // 点击后课程未变化的连续次数
+        pausedByInvalid: false,  // 因无效点击被自动暂停
+        noticeText: '',
+        buttonText: ''
     };
 
     function log(msg) {
@@ -100,6 +107,20 @@
         return rect.width > 0 && rect.height > 0;
     }
 
+    // 是否在视口内：目录里“已学完”的课程标记常带“学习完成”字样，
+    // 若在屏幕外仍被当成弹窗，就会误判成“本节已完成”而反复点下一节。
+    function isInViewport(el, doc) {
+        try {
+            const rect = el.getBoundingClientRect();
+            const win = doc.defaultView || window;
+            const h = win.innerHeight || 99999;
+            const w = win.innerWidth || 99999;
+            return rect.bottom > 0 && rect.top < h && rect.right > 0 && rect.left < w;
+        } catch (e) {
+            return true; // 判断不了就不拦，避免漏掉正常弹窗
+        }
+    }
+
     function safeClick(el) {
         if (!el) return false;
         try {
@@ -110,6 +131,54 @@
             log('点击失败: ' + e.message);
             return false;
         }
+    }
+
+    // 取当前课程标识：优先 URL 里的 lesson_id，其次视频地址
+    function getLessonId() {
+        const href = location.href;
+        const m = href.match(/lesson[_-]?id=([^&#]+)/i) ||
+                  href.match(/chapter[_-]?id=([^&#]+)/i) ||
+                  href.match(/video[_-]?id=([^&#]+)/i);
+        if (m) return m[1];
+        try {
+            const v = state.lastVideo;
+            if (v && (v.currentSrc || v.src)) return 'src:' + String(v.currentSrc || v.src).slice(-80);
+        } catch (e) { }
+        return 'href:' + href;
+    }
+
+    // 校验上一次点击“下一节”后课程是否真的切换了。
+    // 跨专题时平台可能弹出“下一节”但目标课未加载，若不加校验就会每 4 秒重复无效点击。
+    function verifyPendingClick() {
+        const p = state.pendingClick;
+        if (!p) return;
+        const nowLesson = getLessonId();
+
+        // 课程一旦变化，立即确认成功，让自动播放尽快接管
+        if (nowLesson !== p.fromLesson) {
+            log('确认课程已切换: ' + p.fromLesson + ' → ' + nowLesson);
+            state.invalidClickCount = 0;
+            state.pausedByInvalid = false;
+            state.pendingClick = null;
+            renderStatus();
+            return;
+        }
+
+        // 课程没变且还没到校验时间，继续等
+        if (Date.now() - p.time < CONFIG.switchVerifyDelay) return;
+
+        // 超时仍没换课：判定为无效点击
+        state.invalidClickCount++;
+        log('点击“' + p.clickText + '”后课程未变化（' + nowLesson + '），无效点击 ' +
+            state.invalidClickCount + '/' + CONFIG.maxInvalidClicks);
+        state.pendingClick = null;
+        if (state.invalidClickCount >= CONFIG.maxInvalidClicks) {
+            state.pausedByInvalid = true;
+            CONFIG.isRunning = false;
+            saveSettings();
+            log('连续无效点击，已自动暂停。可在面板点“重置”恢复，或检查平台是否需要手动播放。');
+        }
+        renderStatus();
     }
 
     // 在当前文档及其同源 iframe 中递归查找，返回第一个命中的结果
@@ -170,12 +239,16 @@
             if (!text || text.length > 80) continue;
             if (!CONFIG.completionKeywords.some(k => text.includes(k))) continue;
             if (!isVisible(el, doc)) continue;
+            if (!isInViewport(el, doc)) continue;
             if (text.length < bestLen) {
                 best = el;
                 bestLen = text.length;
             }
         }
-        if (best) log(path + ' 找到完成提示: "' + (best.innerText || best.textContent).trim() + '"');
+        if (best) {
+            state.noticeText = (best.innerText || best.textContent).trim();
+            log(path + ' 找到完成提示: "' + state.noticeText + '"');
+        }
         return best;
     }
 
@@ -211,7 +284,10 @@
 
         let btn = pick('button, a, [role="button"], input[type="button"], input[type="submit"]', false);
         if (!btn) btn = pick('div, span, li', true);
-        if (btn) log(path + ' 找到下一节按钮: "' + (btn.innerText || btn.textContent || btn.value || '').trim() + '"');
+        if (btn) {
+            state.buttonText = (btn.innerText || btn.textContent || btn.value || '').trim();
+            log(path + ' 找到下一节按钮: "' + state.buttonText + '"');
+        }
         return btn;
     }
 
@@ -259,7 +335,44 @@
         }
     }
 
-    // 自动播放：切到下一节后视频常处于暂停态，尝试播放；被浏览器拦截则先静音再试
+    // 点击“封面 + 大播放按钮”型播放器上的播放按钮。
+    // 这类平台切换课程后只显示封面图，video.play() 常常不生效，必须真的点按钮。
+    function clickPlayerPlayButton(video) {
+        try {
+            const doc = video.ownerDocument;
+            if (!doc) return false;
+            const selectors = [
+                '.vjs-big-play-button', '.vjs-play-control',
+                '[class*="big-play"]', '[class*="play-btn"]',
+                '[class*="playButton"]', '[class*="play-button"]',
+                '[class*="player-play"]',
+                'button[title*="播放"]', 'button[aria-label*="Play"]',
+                'button[aria-label*="播放"]', '.play-btn', '.play-button'
+            ];
+            const vrect = video.getBoundingClientRect();
+            for (const sel of selectors) {
+                let els;
+                try { els = doc.querySelectorAll(sel); } catch (e) { continue; }
+                for (const el of els) {
+                    if (!isVisible(el, doc)) continue;
+                    const rect = el.getBoundingClientRect();
+                    // 只点视频附近的按钮，避免误点页面上其它播放控件
+                    const near = !(rect.right < vrect.left - 120 || rect.left > vrect.right + 120 ||
+                                   rect.bottom < vrect.top - 120 || rect.top > vrect.bottom + 120);
+                    if (!near) continue;
+                    if (safeClick(el)) {
+                        log('已点击播放器播放按钮: ' + sel);
+                        return true;
+                    }
+                }
+            }
+        } catch (e) {
+            log('点击播放器播放按钮异常: ' + e.message);
+        }
+        return false;
+    }
+
+    // 自动播放：先点播放器的播放按钮（封面型必需），再调 video.play()；被拦截则静音重试
     function ensurePlaying(video) {
         if (!video) return;
         let paused = false;
@@ -267,8 +380,14 @@
         if (!paused) return;                       // 已经在播，不动
         if (isVideoCompleted(video)) return;       // 已播完，不用播
 
-        // 避免和“手动点下一节”后的加载等待冲突，但等待期结束后由主循环持续尝试
-        log('视频处于暂停态，尝试自动播放');
+        // 同一个视频 3 秒内只尝试一次，避免每轮都注册延时回调
+        const now = Date.now();
+        if (video._wbLastPlayAttempt && now - video._wbLastPlayAttempt < 3000) return;
+        video._wbLastPlayAttempt = now;
+
+        log('视频暂停，尝试自动播放');
+        clickPlayerPlayButton(video);
+
         try {
             const p = video.play();
             if (p && typeof p.catch === 'function') {
@@ -292,6 +411,16 @@
         } catch (e) {
             log('调用 play() 异常: ' + e.message);
         }
+
+        // 延时兜底：1.5 秒后仍暂停，再点一次播放按钮
+        setTimeout(function () {
+            let stillPaused = false;
+            try { stillPaused = video.paused; } catch (e) { }
+            if (stillPaused && !isVideoCompleted(video)) {
+                log('播放未生效，再次尝试点击播放器播放按钮');
+                clickPlayerPlayButton(video);
+            }
+        }, 1500);
     }
 
     // ---------- 控制面板 ----------
@@ -302,7 +431,7 @@
         panel = document.createElement('div');
         panel.id = 'wb-course-panel';
         panel.style.cssText = [
-            'position:fixed', 'bottom:12px', 'right:12px', 'width:210px',
+            'position:fixed', 'bottom:12px', 'right:12px', 'width:250px',
             'background:rgba(24,26,32,0.88)', 'color:#fff', 'padding:10px',
             'border-radius:8px', 'font-size:12px', 'line-height:1.6',
             'z-index:2147483000', 'font-family:system-ui,sans-serif',
@@ -310,9 +439,10 @@
         ].join(';');
 
         panel.innerHTML =
-            '<div style="font-weight:bold;margin-bottom:4px">课程自动下一集</div>' +
+            '<div style="font-weight:bold;margin-bottom:4px">课程自动下一集 v2.3</div>' +
             '<div id="wb-status">状态: ' + (CONFIG.isRunning ? '运行中' : '已暂停') + '</div>' +
-            '<div id="wb-found" style="color:#9fe0a0">视频:- 完成提示:- 按钮:-</div>' +
+            '<div id="wb-found" style="color:#9fe0a0">视频:- 完成:- 按钮:-</div>' +
+            '<div id="wb-diag" style="color:#a8c8e8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">课:- 提示:- 按钮:-</div>' +
             '<div style="margin:4px 0">' +
             '<label><input type="checkbox" id="wb-stuck" ' + (CONFIG.enableVideoStuckCheck ? 'checked' : '') + '> 防卡住</label> ' +
             '<label><input type="checkbox" id="wb-next" ' + (CONFIG.enableAutoNext ? 'checked' : '') + '> 自动下一节</label>' +
@@ -326,6 +456,7 @@
             '</div>' +
             '<div style="display:flex;gap:4px;margin-top:4px">' +
             '<button id="wb-click" style="flex:1">手动下一节</button>' +
+            '<button id="wb-reset" style="flex:1">重置</button>' +
             '</div>';
 
         (document.body || document.documentElement).appendChild(panel);
@@ -336,6 +467,8 @@
                 state.isLastSection = false;
                 state.noButtonCount = 0;
                 state.skipUntil = 0;
+                state.pausedByInvalid = false;
+                state.invalidClickCount = 0;
             }
             this.textContent = CONFIG.isRunning ? '暂停' : '继续';
             saveSettings();
@@ -379,6 +512,19 @@
             log('自动播放已' + (this.checked ? '开启' : '关闭'));
         });
 
+        document.getElementById('wb-reset').addEventListener('click', function () {
+            state.pendingClick = null;
+            state.invalidClickCount = 0;
+            state.pausedByInvalid = false;
+            state.isLastSection = false;
+            state.noButtonCount = 0;
+            state.skipUntil = 0;
+            CONFIG.isRunning = true;
+            saveSettings();
+            log('已重置，重新开始检测');
+            renderStatus();
+        });
+
         return panel;
     }
 
@@ -388,12 +534,24 @@
         if (!statusEl || !foundEl) return;
 
         let status = CONFIG.isRunning ? '运行中' : '已暂停';
-        if (state.isLastSection) status = '已暂停(疑似最后一节)';
+        if (state.isLastSection) status = '已暂停(最后一节)';
+        if (state.pausedByInvalid) status = '已暂停(点击无效)';
         statusEl.textContent = '状态: ' + status + ' | 已点' + state.clickedCount + '次';
         foundEl.textContent =
             '视频:' + (state.lastVideo ? '有' : '-') +
             ' 完成:' + (state.lastNotice ? '有' : '-') +
             ' 按钮:' + (state.lastNextBtn ? '有' : '-');
+
+        const diagEl = document.getElementById('wb-diag');
+        if (diagEl) {
+            const notice = state.noticeText ? state.noticeText.slice(0, 14) : '-';
+            const btn = state.buttonText ? state.buttonText.slice(0, 10) : '-';
+            diagEl.textContent = '课:' + getLessonId() + ' 提示:' + notice + ' 按钮:' + btn;
+            diagEl.title = '课:' + getLessonId() + '\n提示:' + (state.noticeText || '-') +
+                           '\n按钮:' + (state.buttonText || '-');
+        }
+        const toggleEl = document.getElementById('wb-toggle');
+        if (toggleEl) toggleEl.textContent = CONFIG.isRunning ? '暂停' : '继续';
     }
 
     // ---------- 主循环 ----------
@@ -401,19 +559,25 @@
         // SPA 页面（#/路由）常会重建 DOM，把面板节点清掉；这里保证它一直在
         ensurePanel();
 
+        // 先校验上一次点击是否真的换了课（即使脚本处于暂停也要校验）
+        verifyPendingClick();
+
         if (!CONFIG.isRunning) {
             renderStatus();
             return;
         }
 
         const now = Date.now();
+        const lesson = getLessonId();
 
-        log('=== 开始检测 ===');
+        log('=== 开始检测 [课:' + lesson + '] ===');
         const video = searchAllFrames(findVideo);
 
         state.lastVideo = video;
         state.lastNotice = null;
         state.lastNextBtn = null;
+        state.noticeText = '';
+        state.buttonText = '';
         renderStatus();
 
         // 关键：没有可见 video 就完全不动作。
@@ -423,14 +587,20 @@
             return;
         }
 
-        // 自动播放：切到下一节后若视频是暂停的，尝试播放（放在等待期之前，尽早触发）
-        if (CONFIG.enableAutoPlay) {
+        // 上一次点的“下一节”还没让课程切换时，不播放也不再点，等校验结果
+        if (!state.pendingClick && CONFIG.enableAutoPlay) {
             ensurePlaying(video);
         }
 
         // 检测到下一节刚点过、页面还在加载时，后面的“判断完成”先跳过，避免误判
         if (now < state.skipUntil) {
             log('等待页面加载中...');
+            return;
+        }
+
+        // 课程还没切换，绝不再次点击，避免原地疯涨计数
+        if (state.pendingClick) {
+            log('等待确认上一节点击是否生效，暂不重复点击');
             return;
         }
 
@@ -450,15 +620,24 @@
         state.lastNextBtn = nextBtn;
         renderStatus();
 
-        // “完成提示”出现，或视频已播完，就算本节课结束
-        const completed = !!notice || isVideoCompleted(video);
+        // 完成判定收紧：视频停在封面（暂停且在开头）时，即使页面残留“学习完成”
+        // 字样也不算完成。跨专题切换时旧弹窗/目录完成标记常残留，这是疯涨的根因之一。
+        let currentTime = 0;
+        let pausedNow = true;
+        try { currentTime = video.currentTime || 0; } catch (e) { }
+        try { pausedNow = video.paused !== false; } catch (e) { }
+        const atCover = pausedNow && currentTime < 3;
+        const completed = (!!notice && !atCover) || isVideoCompleted(video);
 
         if (completed && nextBtn) {
+            const fromLesson = getLessonId();       // 必须在点击前取，点击后 URL 可能立刻变
+            const clickText = state.buttonText || '下一节';
             if (safeClick(nextBtn)) {
+                state.pendingClick = { time: Date.now(), fromLesson: fromLesson, clickText: clickText };
                 state.clickedCount++;
                 state.noButtonCount = 0;
                 state.skipUntil = Date.now() + CONFIG.afterClickDelay;
-                log('已点击“下一节”，本轮共点击 ' + state.clickedCount + ' 次');
+                log('已点击“' + clickText + '”，本轮共点击 ' + state.clickedCount + ' 次（待确认课程切换）');
             }
         } else if (completed && !nextBtn) {
             state.noButtonCount++;
@@ -472,13 +651,13 @@
             }
         } else {
             state.noButtonCount = 0;
-            log('本节尚未播完，等待中');
+            log('本节尚未播完，等待中 [课:' + lesson + ']');
         }
     }
 
     // ---------- 启动 ----------
     function init() {
-        log('课程自动下一集助手 v2.2 已启动');
+        log('课程自动下一集助手 v2.3 已启动');
         log('匹配任意网站；完成关键词: ' + CONFIG.completionKeywords.join(' / '));
         log('下一节关键词: ' + CONFIG.nextKeywords.join(' / '));
 
