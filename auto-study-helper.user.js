@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         课程自动下一集助手（通用版）
 // @namespace    http://tampermonkey.net/
-// @version      2.3
+// @version      2.4
 // @description  视频播完自动点“下一节”，并自动播放新视频；校验课程是否真的切换，防止跨专题时无效连点。Fork 自 E7G/ocs-helper (MIT)
 // @author       E7G (原作者) / WorkBuddy (通用化改造)
 // @match        *://*/*
@@ -439,7 +439,7 @@
         ].join(';');
 
         panel.innerHTML =
-            '<div style="font-weight:bold;margin-bottom:4px">课程自动下一集 v2.3</div>' +
+            '<div style="font-weight:bold;margin-bottom:4px">课程自动下一集 v2.4</div>' +
             '<div id="wb-status">状态: ' + (CONFIG.isRunning ? '运行中' : '已暂停') + '</div>' +
             '<div id="wb-found" style="color:#9fe0a0">视频:- 完成:- 按钮:-</div>' +
             '<div id="wb-diag" style="color:#a8c8e8;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">课:- 提示:- 按钮:-</div>' +
@@ -450,13 +450,13 @@
             '<div style="margin:4px 0">' +
             '<label><input type="checkbox" id="wb-play" ' + (CONFIG.enableAutoPlay ? 'checked' : '') + '> 自动播放新视频</label>' +
             '</div>' +
-            '<div style="display:flex;gap:4px;flex-wrap:wrap">' +
-            '<button id="wb-toggle" style="flex:1">' + (CONFIG.isRunning ? '暂停' : '继续') + '</button>' +
-            '<button id="wb-test" style="flex:1">立即检测</button>' +
+            '<div style="display:flex;gap:5px;flex-wrap:wrap">' +
+            '<button id="wb-toggle" style="flex:1;padding:6px 2px;border:0;border-radius:5px;cursor:pointer;font-weight:bold;color:#fff;background:#3b82f6">' + (CONFIG.isRunning ? '暂停' : '继续') + '</button>' +
+            '<button id="wb-test" style="flex:1;padding:6px 2px;border:0;border-radius:5px;cursor:pointer;font-weight:bold;color:#fff;background:#10b981">立即检测</button>' +
             '</div>' +
-            '<div style="display:flex;gap:4px;margin-top:4px">' +
-            '<button id="wb-click" style="flex:1">手动下一节</button>' +
-            '<button id="wb-reset" style="flex:1">重置</button>' +
+            '<div style="display:flex;gap:5px;margin-top:5px">' +
+            '<button id="wb-click" style="flex:1;padding:6px 2px;border:0;border-radius:5px;cursor:pointer;font-weight:bold;color:#1f2937;background:#fbbf24">手动下一节</button>' +
+            '<button id="wb-reset" style="flex:1;padding:6px 2px;border:0;border-radius:5px;cursor:pointer;font-weight:bold;color:#fff;background:#ef4444">重置</button>' +
             '</div>';
 
         (document.body || document.documentElement).appendChild(panel);
@@ -523,6 +523,16 @@
             saveSettings();
             log('已重置，重新开始检测');
             renderStatus();
+        });
+
+        // 鼠标悬停时提亮，按下时轻微缩放，按钮反馈更明显
+        ['wb-toggle', 'wb-test', 'wb-click', 'wb-reset'].forEach(function (id) {
+            const b = document.getElementById(id);
+            if (!b) return;
+            b.addEventListener('mouseover', function () { this.style.filter = 'brightness(1.15)'; });
+            b.addEventListener('mouseout', function () { this.style.filter = ''; });
+            b.addEventListener('mousedown', function () { this.style.transform = 'scale(0.96)'; });
+            b.addEventListener('mouseup', function () { this.style.transform = ''; });
         });
 
         return panel;
@@ -657,7 +667,7 @@
 
     // ---------- 启动 ----------
     function init() {
-        log('课程自动下一集助手 v2.3 已启动');
+        log('课程自动下一集助手 v2.4 已启动');
         log('匹配任意网站；完成关键词: ' + CONFIG.completionKeywords.join(' / '));
         log('下一节关键词: ' + CONFIG.nextKeywords.join(' / '));
 
