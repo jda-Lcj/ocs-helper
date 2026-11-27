@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         课程自动下一集助手（通用版）
 // @namespace    http://tampermonkey.net/
-// @version      2.0
-// @description  视频播完弹出“下一节”时自动点击，支持任意课程平台（含 iframe），带视频防卡住与可视化控制面板。Fork 自 E7G/ocs-helper (MIT)
+// @version      2.1
+// @description  视频播完弹出“下一节”时自动点击，支持任意课程平台（含 iframe）。仅在检测到视频的页面工作，带防卡住与控制面板。Fork 自 E7G/ocs-helper (MIT)
 // @author       E7G (原作者) / WorkBuddy (通用化改造)
 // @match        *://*/*
 // @grant        GM_setValue
@@ -152,6 +152,7 @@
     }
 
     // 找“学习完成”提示：取文字最短的可见元素，尽量定位到弹窗本身而不是 body
+    // 增加排除：script/style/输入框，以及带 contenteditable 的编辑区（防止把源码/文字当弹窗）
     function findCompletionNotice(doc, path) {
         const candidates = Array.from(
             doc.querySelectorAll('div, span, p, h1, h2, h3, h4, strong, section')
@@ -159,6 +160,7 @@
         let best = null;
         let bestLen = Infinity;
         for (const el of candidates) {
+            if (el.closest('script, style, textarea, pre, code, [contenteditable="true"]')) continue;
             const text = (el.innerText || el.textContent || '').trim();
             if (!text || text.length > 80) continue;
             if (!CONFIG.completionKeywords.some(k => text.includes(k))) continue;
@@ -173,11 +175,23 @@
     }
 
     // 找“下一节”按钮：先在 button/a 中按精确文字匹配，再兜底到 div/span
+    // 排除 script/style/源码区，避免把 GitHub 等代码页里的文字误当成按钮
     function findNextButton(doc, path) {
-        function pick(selectorList) {
+        function pick(selectorList, allowPlainDiv) {
             let best = null;
             let bestLen = Infinity;
             for (const el of Array.from(doc.querySelectorAll(selectorList))) {
+                if (el.closest('script, style, textarea, pre, code, [contenteditable="true"]')) continue;
+                const isControl = /^(BUTTON|A|INPUT)$/.test(el.tagName) ||
+                    el.getAttribute('role') === 'button' || el.onclick || el.getAttribute('onclick');
+                if (allowPlainDiv && !isControl) {
+                    // 普通 div/span 兜底：要求鼠标样式是手型，或 class 里带 btn/button/next
+                    let win = doc.defaultView || window;
+                    let cursor = '';
+                    try { cursor = win.getComputedStyle(el).cursor; } catch (e) { }
+                    const cls = String(el.className || '');
+                    if (cursor !== 'pointer' && !/btn|button|next|continue/i.test(cls)) continue;
+                }
                 const text = (el.innerText || el.textContent || el.value || '').trim();
                 if (!text || text.length > 20) continue;
                 if (!CONFIG.nextKeywords.some(k => text === k || text.includes(k))) continue;
@@ -190,8 +204,8 @@
             return best;
         }
 
-        let btn = pick('button, a, [role="button"], input[type="button"], input[type="submit"]');
-        if (!btn) btn = pick('div, span, li');
+        let btn = pick('button, a, [role="button"], input[type="button"], input[type="submit"]', false);
+        if (!btn) btn = pick('div, span, li', true);
         if (btn) log(path + ' 找到下一节按钮: "' + (btn.innerText || btn.textContent || btn.value || '').trim() + '"');
         return btn;
     }
@@ -335,6 +349,9 @@
 
     // ---------- 主循环 ----------
     function mainCheck() {
+        // SPA 页面（#/路由）常会重建 DOM，把面板节点清掉；这里保证它一直在
+        ensurePanel();
+
         if (!CONFIG.isRunning) {
             renderStatus();
             return;
@@ -348,16 +365,21 @@
 
         log('=== 开始检测 ===');
         const video = searchAllFrames(findVideo);
-        const notice = searchAllFrames(findCompletionNotice);
-        const nextBtn = searchAllFrames(findNextButton);
 
         state.lastVideo = video;
-        state.lastNotice = notice;
-        state.lastNextBtn = nextBtn;
+        state.lastNotice = null;
+        state.lastNextBtn = null;
         renderStatus();
 
+        // 关键：没有可见 video 就完全不动作。
+        // 这样在 GitHub 代码页等没有视频的页面，脚本不会误把源码里的“下一节”当按钮点击。
+        if (!video) {
+            log('页面没有可见视频元素，跳过（防止在无关页面误点）');
+            return;
+        }
+
         // 防卡住
-        if (CONFIG.enableVideoStuckCheck && video && !isVideoCompleted(video)) {
+        if (CONFIG.enableVideoStuckCheck && !isVideoCompleted(video)) {
             if (isVideoStuck(video)) seekToEnd(video);
         }
 
@@ -365,6 +387,12 @@
             log('自动下一节已关闭');
             return;
         }
+
+        const notice = searchAllFrames(findCompletionNotice);
+        const nextBtn = searchAllFrames(findNextButton);
+        state.lastNotice = notice;
+        state.lastNextBtn = nextBtn;
+        renderStatus();
 
         // “完成提示”出现，或视频已播完，就算本节课结束
         const completed = !!notice || isVideoCompleted(video);
@@ -394,22 +422,30 @@
 
     // ---------- 启动 ----------
     function init() {
-        log('课程自动下一集助手 v2.0 已启动');
+        log('课程自动下一集助手 v2.1 已启动');
         log('匹配任意网站；完成关键词: ' + CONFIG.completionKeywords.join(' / '));
         log('下一节关键词: ' + CONFIG.nextKeywords.join(' / '));
 
-        function boot() {
-            setTimeout(function () {
-                ensurePanel();
+        function start() {
+            ensurePanel();
+            renderStatus();
+            // 只启动一个定时器，避免多次 boot 造成重复点击
+            if (!window.wbCourseTimer) {
                 if (CONFIG.isRunning) {
                     window.wbCourseTimer = setInterval(mainCheck, CONFIG.checkInterval);
                 }
-                renderStatus();
-            }, 800);
+                // 兜底：即使暂时没视频，也每 2 秒检查一次面板是否被 SPA 清掉
+                window.wbPanelGuard = setInterval(function () { ensurePanel(); }, CONFIG.checkInterval);
+            }
         }
 
-        if (document.readyState === 'complete') boot();
-        else window.addEventListener('load', boot);
+        // 不再依赖 load 事件（SPA 页面 load 触发早、DOM 还没渲染完）
+        // 多点时间启动，且每次都只启动一个定时器
+        setTimeout(start, 300);
+        setTimeout(start, 1500);
+        setTimeout(start, 4000);
+        if (document.readyState === 'complete') setTimeout(start, 100);
+        else window.addEventListener('DOMContentLoaded', function () { setTimeout(start, 100); });
     }
 
     init();
